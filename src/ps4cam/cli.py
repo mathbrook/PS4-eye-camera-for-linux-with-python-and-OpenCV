@@ -40,6 +40,10 @@ def main() -> None:
     sp.add_argument("--out", type=Path, default=Path("recordings"),
                     help="where to save the trajectory, log and room scan")
 
+    ep = sub.add_parser("export", help="rebuild room .ply files from a saved Rerun session (.rrd)")
+    ep.add_argument("rrd", type=Path)
+    ep.add_argument("--out", type=Path, default=Path("recordings"))
+
     cp = sub.add_parser("calibrate", help="stereo calibration")
     csub = cp.add_subparsers(dest="step", required=True)
     board = argparse.ArgumentParser(add_help=False)
@@ -80,6 +84,10 @@ def main() -> None:
     elif a.cmd == "slam":
         from .slam import run
         run(a.calib, a.orbslam, a.out)
+    elif a.cmd == "export":
+        from .slam import export
+        for path in export(a.rrd, a.out):
+            print(f"saved {path}")
     elif a.step == "auto":
         from .autocal import DEFAULT_SCREEN_WIDTH_MM, run
         run(a.out, a.device, a.swap, a.screen_width_mm or DEFAULT_SCREEN_WIDTH_MM, a.scale)

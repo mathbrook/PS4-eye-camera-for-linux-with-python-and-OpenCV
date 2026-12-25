@@ -88,3 +88,92 @@ def test_parsed_floats_are_aligned_whatever_the_header_length():
         assert f.keypoints.ctypes.data % 4 == 0
         _, raw = slam.unpack(_pack({"pad": "x" * pad}, np.ones((2, 3), np.float32)))
         assert slam.floats(raw, 3).ctypes.data % 4 == 0
+
+
+def test_voxel_cloud_returns_only_new_points():
+    c = slam.VoxelCloud()
+    xyz = np.array([[0, 0, 1], [0.001, 0, 1], [0.5, 0, 1], [-0.5, -0.2, 2]], np.float32)
+    rgb = np.zeros((4, 3), np.uint8)
+    new, _ = c.add(xyz, rgb)
+    assert len(new) == 3 and len(c) == 3  # two points shared a voxel
+    new, _ = c.add(xyz + 0.002, rgb)  # same voxels again
+    assert len(new) == 0 and len(c) == 3
+    new, _ = c.add(np.array([[2, 2, 2]], np.float32), rgb[:1])
+    assert len(new) == 1 and len(c) == 4
+
+
+def _room_with_two_maps():
+    room = slam.Room()
+    rgb = np.zeros((1, 3), np.uint8)
+    room.update_map(0, {1: np.eye(4), 2: _rt([0, 0, 0], [1, 0, 0])})
+    room.add(1, np.array([[0, 0, 1]], np.float32), rgb)
+    room.add(2, np.array([[0, 0, 1]], np.float32), rgb)
+    # Tracking lost: ORB-SLAM3 starts map 1 in a fresh frame.
+    room.update_map(1, {5: np.eye(4)})
+    room.add(5, np.array([[0, 0, 2]], np.float32), rgb)
+    return room
+
+
+def test_new_map_keeps_earlier_maps():
+    room = _room_with_two_maps()
+    assert set(room.active_keyframes()) == {5}
+    xyz0, _ = room.map_cloud(0)
+    np.testing.assert_allclose(sorted(xyz0[:, 0]), [0, 1])  # map 0 kept, in its own frame
+    xyz1, _ = room.map_cloud(1)
+    np.testing.assert_allclose(xyz1, [[0, 0, 2]])
+    # ORB-SLAM3 merges map 0 into the active map: its keyframes come back.
+    room.update_map(1, {5: np.eye(4), 1: _rt([0, 0, 0], [0, 3, 0])})
+    assert set(room.active_keyframes()) == {1, 5}
+
+
+def test_save_maps_names_biggest_room(tmp_path):
+    room = _room_with_two_maps()
+    paths = slam.save_maps({m: room.map_cloud(m) for m in room.poses}, tmp_path, "x")
+    assert [p.name for p in paths] == ["room-x.ply", "room-x-map1.ply"]
+
+
+def test_export_rebuilds_rooms_from_recording(tmp_path):
+    import rerun as rr
+
+    room = _room_with_two_maps()
+    rrd = tmp_path / "session.rrd"
+    rec = rr.RecordingStream("test")
+    rec.save(rrd)
+
+    class R:  # the rerun module, bound to this recording
+        def __getattr__(self, name):
+            return getattr(rr, name)
+
+        def log(self, *a, **k):
+            rec.log(*a, **k)
+
+        def set_time(self, *a, **k):
+            rec.set_time(*a, **k)
+
+    rec.set_time("time", duration=0.0)  # the live session's timeline
+    v = slam.Viewer(R(), np.eye(3), (8, 4), blueprint=False)
+    rgb = np.full((1, 3), 200, np.uint8)
+    room0 = slam.Room()
+    room0.update_map(0, {1: np.eye(4), 2: _rt([0, 0, 0], [1, 0, 0])})
+    for kf in (1, 2):
+        rec.set_time("time", duration=kf * 0.1)
+        xyz, c = room0.add(kf, np.array([[0, 0, 1]], np.float32), rgb)
+        v.new_points(room0, kf, room0.poses[0][kf], xyz, c)
+    rec.set_time("time", duration=1.0)
+    v.sync_map(room0, {"kfs": []}, np.zeros((0, 3), np.float32))
+    # Map switch hides map 0 in the viewer; export must still find it.
+    rec.set_time("time", duration=2.0)
+    room0.update_map(1, {5: np.eye(4)})
+    v.sync_map(room0, {"kfs": []}, np.zeros((0, 3), np.float32))
+    rec.set_time("time", duration=3.0)
+    xyz, c = room0.add(5, np.array([[0, 0, 2]], np.float32), rgb)
+    v.new_points(room0, 5, np.eye(4), xyz, c)
+    rec.flush()
+
+    paths = slam.export(rrd, tmp_path / "out")
+    assert [p.name for p in paths] == ["room-session.ply", "room-session-map1.ply"]
+    body = paths[0].read_bytes().split(b"end_header\n", 1)[1]
+    pts = np.frombuffer(body, dtype=[("p", "<f4", 3), ("c", "u1", 3)])
+    np.testing.assert_allclose(sorted(pts["p"][:, 0]), [0, 1], atol=1e-6)
+    assert (pts["c"] == 200).all()
+    assert room  # the pure-logic fixture still builds

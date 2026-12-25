@@ -62,15 +62,15 @@
             freetype
             dbus
             libxkbcommon
-            xorg.libX11
-            xorg.libxcb
-            xorg.libXext
-            xorg.libSM
-            xorg.libICE
-            xorg.xcbutilimage
-            xorg.xcbutilkeysyms
-            xorg.xcbutilrenderutil
-            xorg.xcbutilwm
+            libx11
+            libxcb
+            libxext
+            libsm
+            libice
+            libxcb-image
+            libxcb-keysyms
+            libxcb-render-util
+            libxcb-wm
           ]);
         });
       };

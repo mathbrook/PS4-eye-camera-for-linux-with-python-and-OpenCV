@@ -9,6 +9,9 @@ Dense depth is computed here with SGBM and stored per keyframe, in that
 keyframe's coordinates. Rerun places each keyframe's points with the
 keyframe's pose, so when ORB-SLAM3 corrects a keyframe (loop closure,
 bundle adjustment) the coloured points move with it.
+
+When tracking is lost ORB-SLAM3 starts a new map; earlier maps' points are
+kept (hidden while another map is active) and every map is saved on exit.
 """
 
 import json
@@ -19,7 +22,7 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -30,12 +33,13 @@ from . import camera
 # ORB-SLAM3 eTrackingState
 NOT_READY, NO_IMAGES, NOT_INITIALIZED, OK, RECENTLY_LOST, LOST = -1, 0, 1, 2, 3, 4
 
-DENSE_EVERY_S = 0.4
+DENSE_EVERY_S = 0.1  # SGBM takes ~7 ms at 632x400, so 10 Hz is cheap
 DENSE_STEP = 3  # sample every Nth pixel of the depth map
 MAX_DEPTH_M = 4.0
 MIN_DEPTH_M = 0.25
-KF_POINT_CAP = 40_000  # per keyframe, after voxel thinning
-VOXEL_M = 0.01
+VOXEL_M = 0.01  # one point per 1 cm cube
+KF_POINT_CAP = 300_000  # per keyframe; a safety limit, not a working one
+CONSOLIDATE_EVERY = 20  # new-point batches per keyframe before re-sending its whole cloud
 
 
 def unpack(payload: bytes):
@@ -128,23 +132,82 @@ def transform(T, xyz):
     return xyz @ T[:3, :3].T.astype(np.float32) + T[:3, 3].astype(np.float32)
 
 
+def voxel_keys(xyz, voxel=VOXEL_M) -> np.ndarray:
+    """One int64 per voxel (21 bits per axis: +-10 km at 1 cm)."""
+    k = np.floor(xyz / voxel).astype(np.int64) + (1 << 20)
+    return (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+
+
 def voxel_thin(xyz, rgb, voxel=VOXEL_M):
     """Keep one point per voxel."""
-    keys = np.floor(xyz / voxel).astype(np.int64)
-    _, idx = np.unique(keys, axis=0, return_index=True)
+    _, idx = np.unique(voxel_keys(xyz, voxel), return_index=True)
     return xyz[idx], rgb[idx]
 
 
-@dataclass
-class KeyframeCloud:
-    xyz: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), np.float32))
-    rgb: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), np.uint8))
+class VoxelCloud:
+    """Points in one keyframe's frame, at most one per voxel."""
+
+    def __init__(self):
+        self.xyz = np.zeros((0, 3), np.float32)
+        self.rgb = np.zeros((0, 3), np.uint8)
+        self.keys = np.zeros(0, np.int64)  # sorted, for membership tests
+
+    def __len__(self):
+        return len(self.xyz)
 
     def add(self, xyz, rgb):
-        self.xyz, self.rgb = voxel_thin(np.vstack([self.xyz, xyz]), np.vstack([self.rgb, rgb]))
-        if len(self.xyz) > KF_POINT_CAP:
-            keep = np.random.default_rng(0).choice(len(self.xyz), KF_POINT_CAP, replace=False)
-            self.xyz, self.rgb = self.xyz[keep], self.rgb[keep]
+        """Add points; returns only the ones that landed in new voxels."""
+        keys, idx = np.unique(voxel_keys(xyz), return_index=True)
+        xyz, rgb = xyz[idx], rgb[idx]
+        if len(self.keys):
+            pos = np.minimum(np.searchsorted(self.keys, keys), len(self.keys) - 1)
+            fresh = self.keys[pos] != keys
+            keys, xyz, rgb = keys[fresh], xyz[fresh], rgb[fresh]
+        room = KF_POINT_CAP - len(self.xyz)
+        keys, xyz, rgb = keys[:room], xyz[:room], rgb[:room]
+        self.keys = np.sort(np.concatenate([self.keys, keys]))
+        self.xyz = np.vstack([self.xyz, xyz])
+        self.rgb = np.vstack([self.rgb, rgb])
+        return xyz, rgb
+
+
+class Room:
+    """Dense clouds per keyframe, across every map ORB-SLAM3 makes.
+
+    ORB-SLAM3 starts a new map when it loses track, and may merge maps later.
+    Nothing is thrown away: each map keeps its last known keyframe poses, so
+    every map can be shown again or exported.
+    """
+
+    def __init__(self):
+        self.clouds: dict[int, VoxelCloud] = {}
+        self.home_map: dict[int, int] = {}  # keyframe -> map it was first seen in
+        self.poses: dict[int, dict[int, np.ndarray]] = {}  # map -> keyframe -> T_w_kf
+        self.active_map: int | None = None
+
+    def update_map(self, map_id: int, kf_poses: dict[int, np.ndarray]):
+        self.active_map = map_id
+        self.poses[map_id] = kf_poses
+
+    def add(self, kf_id: int, xyz_kf, rgb):
+        self.home_map.setdefault(kf_id, self.active_map if self.active_map is not None else 0)
+        return self.clouds.setdefault(kf_id, VoxelCloud()).add(xyz_kf, rgb)
+
+    def active_keyframes(self) -> dict[int, np.ndarray]:
+        """Keyframes with clouds in the active map, with their poses."""
+        poses = self.poses.get(self.active_map, {})
+        return {k: T for k, T in poses.items() if k in self.clouds}
+
+    def total_points(self) -> int:
+        return sum(len(c) for c in self.clouds.values())
+
+    def map_cloud(self, map_id: int):
+        """All points of one map in its world frame, thinned to one per voxel."""
+        parts = [(transform(T, self.clouds[k].xyz), self.clouds[k].rgb)
+                 for k, T in self.poses.get(map_id, {}).items() if k in self.clouds]
+        if not parts:
+            return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+        return voxel_thin(np.vstack([p[0] for p in parts]), np.vstack([p[1] for p in parts]))
 
 
 def status_text(f: Frame | None, stats: dict) -> tuple[str, list[str]]:
@@ -170,41 +233,55 @@ def status_text(f: Frame | None, stats: dict) -> tuple[str, list[str]]:
     if state == RECENTLY_LOST:
         return "Lost", advice + ["Hold still, then move back to where you just were."]
     if state == LOST:
-        return "Lost: starting a new map", advice + ["Point back at the area you mapped first."]
+        return "Lost: starting a new map", advice + [
+            "Earlier maps are kept. Point back at an area you mapped to rejoin it."]
     return "Starting ORB-SLAM3", advice
 
 
+def kf_path(map_id: int, kf_id: int) -> str:
+    return f"world/room/map_{map_id}/kf_{kf_id}"
+
+
 class Viewer:
-    """Everything that talks to Rerun."""
+    """Everything that talks to Rerun.
 
-    def __init__(self, rr, rect: Rectifier, size):
-        import rerun.blueprint as rrb
+    Each keyframe is an entity with the keyframe's pose. Its points live in
+    keyframe coordinates under `base` (everything so far, re-logged every
+    CONSOLIDATE_EVERY batches) and `new/b_<n>` (each batch since), so only new
+    points are sent most of the time.
+    """
 
+    def __init__(self, rr, K, size, blueprint=True):
         self.rr = rr
-        rr.send_blueprint(rrb.Blueprint(
-            rrb.Horizontal(
-                rrb.Spatial3DView(origin="world", name="Room"),
-                rrb.Vertical(
-                    rrb.TextDocumentView(origin="status", name="Status"),
-                    rrb.Spatial2DView(origin="world/camera/image", name="Camera"),
-                    rrb.TimeSeriesView(origin="stats", name="Tracking"),
-                    row_shares=[2, 3, 2],
+        if blueprint:
+            import rerun.blueprint as rrb
+
+            rr.send_blueprint(rrb.Blueprint(
+                rrb.Horizontal(
+                    rrb.Spatial3DView(origin="world", name="Room"),
+                    rrb.Vertical(
+                        rrb.TextDocumentView(origin="status", name="Status"),
+                        rrb.Spatial2DView(origin="world/camera/image", name="Camera"),
+                        rrb.TimeSeriesView(origin="stats", name="Tracking"),
+                        row_shares=[2, 3, 2],
+                    ),
+                    column_shares=[3, 2],
                 ),
-                column_shares=[3, 2],
-            ),
-            collapse_panels=True,
-        ))
+                collapse_panels=True,
+            ))
         rr.log("world", rr.ViewCoordinates.RDF, static=True)  # ORB-SLAM3: x right, y down, z forward
-        rr.log("world/camera/image", rr.Pinhole(image_from_camera=rect.K, resolution=list(size),
+        rr.log("world/camera/image", rr.Pinhole(image_from_camera=K, resolution=list(size),
                                                 image_plane_distance=0.15), static=True)
         self.trail = []
+        self.shown: dict[int, int] = {}  # visible keyframe -> batches since its last base
 
     def status(self, f, stats, counts):
         title, advice = status_text(f, stats)
         lines = [f"# {title}", ""] + [f"- {a}" for a in advice] + [
             "",
             f"**Keyframes** {counts['kfs']}  ·  **Map points** {counts['mappts']}  ·  "
-            f"**Room points** {counts['dense']:,}  ·  **Path** {counts['path_m']:.1f} m",
+            f"**Room points** {counts['dense']:,}  ·  **Maps** {counts['maps']}  ·  "
+            f"**Path** {counts['path_m']:.1f} m",
         ]
         self.rr.log("status", self.rr.TextDocument("\n".join(lines), media_type=self.rr.MediaType.MARKDOWN))
 
@@ -225,23 +302,50 @@ class Viewer:
         rr.log("stats/fps", rr.Scalars(stats["fps"]))
         rr.log("stats/track_ms", rr.Scalars(f.header.get("track_ms", 0)))
 
-    def keyframe_cloud(self, kf_id, T_w_kf, cloud: KeyframeCloud):
+    def _pose(self, path, T):
+        self.rr.log(path, self.rr.Transform3D(translation=T[:3, 3], mat3x3=T[:3, :3]))
+
+    def _base(self, path, cloud: VoxelCloud):
         rr = self.rr
-        path = f"world/room/kf_{kf_id}"
-        rr.log(path, rr.Transform3D(translation=T_w_kf[:3, 3], mat3x3=T_w_kf[:3, :3]))
-        rr.log(path, rr.Points3D(cloud.xyz, colors=cloud.rgb, radii=0.004))
+        rr.log(f"{path}/base", rr.Points3D(cloud.xyz, colors=cloud.rgb, radii=0.004))
+        rr.log(f"{path}/new", rr.Clear(recursive=True))
 
-    def keyframe_pose(self, kf_id, T_w_kf):
-        self.rr.log(f"world/room/kf_{kf_id}", self.rr.Transform3D(translation=T_w_kf[:3, 3], mat3x3=T_w_kf[:3, :3]))
+    def new_points(self, room: Room, kf_id, T_w_kf, xyz, rgb):
+        """Show a batch of new points for a keyframe of the active map."""
+        path = kf_path(room.home_map[kf_id], kf_id)
+        if kf_id not in self.shown:
+            self._pose(path, T_w_kf)
+            self.shown[kf_id] = 0
+        if not len(xyz):
+            return
+        n = self.shown[kf_id]
+        if n >= CONSOLIDATE_EVERY:
+            self._base(path, room.clouds[kf_id])
+            self.shown[kf_id] = 0
+        else:
+            self.rr.log(f"{path}/new/b_{n}", self.rr.Points3D(xyz, colors=rgb, radii=0.004))
+            self.shown[kf_id] = n + 1
 
-    def sparse_map(self, header, pts):
+    def sync_map(self, room: Room, header, pts):
+        """Follow ORB-SLAM3's keyframe corrections; show only the active map."""
         rr = self.rr
         rr.log("world/map/points", rr.Points3D(pts, colors=[150, 150, 160], radii=0.006))
         kf_pos = np.array([pose(T)[:3, 3] for _, T in header["kfs"]]) if header["kfs"] else np.zeros((0, 3))
         rr.log("world/map/keyframes", rr.Points3D(kf_pos, colors=[90, 160, 255], radii=0.012))
 
-    def reset(self):
-        self.rr.log("world/room", self.rr.Clear(recursive=True))
+        active = room.active_keyframes()
+        for kf_id in list(self.shown):
+            if kf_id not in active:  # another map, or culled: hide (data is kept)
+                rr.log(kf_path(room.home_map[kf_id], kf_id), rr.Clear(recursive=True))
+                del self.shown[kf_id]
+        for kf_id, T in active.items():
+            path = kf_path(room.home_map[kf_id], kf_id)
+            self._pose(path, T)
+            if kf_id not in self.shown:  # back in view (map merged or revisited)
+                self._base(path, room.clouds[kf_id])
+                self.shown[kf_id] = 0
+
+    def new_map(self):
         self.rr.log("world/path", self.rr.Clear(recursive=True))
         self.trail.clear()
 
@@ -254,6 +358,17 @@ def save_ply(path: Path, xyz, rgb):
         rec = np.empty(len(xyz), dtype=[("p", "<f4", 3), ("c", "u1", 3)])
         rec["p"], rec["c"] = xyz, rgb
         f.write(rec.tobytes())
+
+
+def save_maps(clouds: dict[int, tuple], out_dir: Path, stamp: str) -> list[Path]:
+    """room-<stamp>.ply for the biggest map, room-<stamp>-map<N>.ply for the rest."""
+    saved = []
+    ranked = sorted(((len(xyz), m) for m, (xyz, _) in clouds.items() if len(xyz)), reverse=True)
+    for i, (_, m) in enumerate(ranked):
+        path = out_dir / (f"room-{stamp}.ply" if i == 0 else f"room-{stamp}-map{m}.ply")
+        save_ply(path, *clouds[m])
+        saved.append(path)
+    return saved
 
 
 def _spawn_rerun(rr):
@@ -312,10 +427,8 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                            stdout=log, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
 
     viewer = rect = dense = None
-    clouds: dict[int, KeyframeCloud] = {}
-    kf_poses: dict[int, np.ndarray] = {}
-    map_id = None
-    counts = {"kfs": 0, "mappts": 0, "dense": 0, "path_m": 0.0}
+    room = Room()
+    counts = {"kfs": 0, "mappts": 0, "dense": 0, "maps": 0, "path_m": 0.0}
     stats = {"fps": 0.0}
     last_dense = 0.0
     last_t = None
@@ -340,28 +453,19 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
 
             if mp is not None and viewer is not None:
                 h, raw = unpack(mp)
-                if map_id is not None and h["map_id"] != map_id:
-                    viewer.reset()
-                    clouds.clear()
-                    kf_poses.clear()
-                    counts["path_m"] = 0.0
+                if room.active_map is not None and h["map_id"] != room.active_map:
+                    viewer.new_map()
                     last_pos = None
-                map_id = h["map_id"]
+                room.update_map(h["map_id"], {int(i): pose(T) for i, T in h["kfs"]})
                 pts = floats(raw, 3)
-                viewer.sparse_map(h, pts)
-                kf_poses = {int(i): pose(T) for i, T in h["kfs"]}
-                for kf_id in list(clouds):
-                    if kf_id in kf_poses:
-                        viewer.keyframe_pose(kf_id, kf_poses[kf_id])
-                    else:  # culled by ORB-SLAM3
-                        viewer.rr.log(f"world/room/kf_{kf_id}", viewer.rr.Clear(recursive=True))
-                        del clouds[kf_id]
-                counts["kfs"], counts["mappts"] = len(kf_poses), len(pts)
+                viewer.sync_map(room, h, pts)
+                counts["kfs"], counts["mappts"] = len(h["kfs"]), len(pts)
+                counts["maps"] = len({m for m in room.home_map.values()})
 
             if fr is None:
                 if viewer is not None:
                     viewer.status(f, stats, counts)
-                time.sleep(0.01)
+                time.sleep(0.005)
                 continue
 
             f = Frame.parse(fr)
@@ -369,7 +473,7 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
             if viewer is None:
                 rect = Rectifier(npz, size)
                 dense = Dense(rect.K, rect.baseline)
-                viewer = Viewer(rr, rect, size)
+                viewer = Viewer(rr, rect.K, size)
 
             t = f.header["t"]
             if last_t is not None and t > last_t:
@@ -399,10 +503,9 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                 T_w_kf = pose(f.header["T_w_ref"])
                 # Camera points -> world -> reference keyframe coordinates.
                 T_kf_c = np.linalg.inv(T_w_kf) @ pose(f.header["Twc"])
-                cloud = clouds.setdefault(kf_id, KeyframeCloud())
-                cloud.add(transform(T_kf_c, xyz), rgb)
-                viewer.keyframe_cloud(kf_id, kf_poses.get(kf_id, T_w_kf), cloud)
-                counts["dense"] = sum(len(c.xyz) for c in clouds.values())
+                new_xyz, new_rgb = room.add(kf_id, transform(T_kf_c, xyz), rgb)
+                viewer.new_points(room, kf_id, room.active_keyframes().get(kf_id, T_w_kf), new_xyz, new_rgb)
+                counts["dense"] = room.total_points()
 
             viewer.status(f, stats, counts)
     finally:
@@ -417,14 +520,8 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
         log.close()
         session.close()
 
-        if clouds:
-            parts = [(transform(kf_poses.get(i, np.eye(4)), c.xyz), c.rgb) for i, c in clouds.items() if i in kf_poses]
-            if parts:
-                xyz = np.vstack([p[0] for p in parts])
-                rgb = np.vstack([p[1] for p in parts])
-                ply = out_dir / f"room-{stamp}.ply"
-                save_ply(ply, xyz, rgb)
-                print(f"saved {len(xyz):,} coloured points to {ply}")
+        for path in save_maps({m: room.map_cloud(m) for m in room.poses}, out_dir, stamp):
+            print(f"saved {path}")
         # Otherwise the viewer keeps showing the last live status forever.
         lines = ["# Stopped", ""]
         if orb.returncode not in (0, None, -signal.SIGINT):
@@ -435,3 +532,58 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
         else:
             lines += ["Session ended. Run `ps4cam slam` again to start a new one."]
         rr.log("status", rr.TextDocument("\n".join(lines), media_type=rr.MediaType.MARKDOWN))
+
+
+def export(rrd: Path, out_dir: Path) -> list[Path]:
+    """Rebuild room point clouds from a `ps4cam slam` Rerun recording.
+
+    For each keyframe, takes the last pose and every batch of points it was
+    sent (Clears from map switches are ignored, so nothing hidden is lost).
+    """
+    import rerun as rr
+
+    last: dict[str, object] = {}  # column -> last non-empty value
+    with rr.server.Server(host="127.0.0.1", datasets={"s": [str(rrd)]}) as srv:
+        # Keep the client and dataset alive while the query streams.
+        client = srv.client()
+        dataset = client.get_dataset("s")
+        df = dataset.filter_contents("/world/room/**").reader(index="time")
+        for batch in df.execute_stream():
+            b = batch.to_pyarrow()
+            for name in b.schema.names:
+                if "/world/room/map_" not in name:
+                    continue
+                col = b.column(name)
+                for i in range(len(col) - 1, -1, -1):
+                    v = col[i]
+                    if v.is_valid and v.as_py():
+                        last[name] = v
+                        break
+
+    # "/world/room/map_<m>/kf_<k>[/base|/new/b_<n>]:<Archetype>:<field>"
+    by_kf: dict[tuple[int, int], dict[str, list]] = {}
+    for name, v in last.items():
+        path, _, comp = name.partition(":")
+        parts = path.split("/")
+        m, k = int(parts[3][4:]), int(parts[4][3:])
+        entry = by_kf.setdefault((m, k), {"pos": [], "col": []})
+        if comp.endswith("translation"):
+            entry["t"] = np.array(v.as_py(), np.float32)
+        elif comp.endswith("mat3x3"):
+            entry["R"] = np.array(v.as_py(), np.float32).reshape(3, 3, order="F")  # Rerun is column-major
+        elif comp.endswith("positions"):
+            entry["pos"].append(np.array(v.as_py(), np.float32).reshape(-1, 3))
+            key = name.replace("positions", "colors")
+            c = np.array(last[key].as_py(), np.uint32) if key in last else np.full(len(entry["pos"][-1]), ~np.uint32(0))
+            entry["col"].append(np.stack([(c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255], 1).astype(np.uint8))
+
+    maps: dict[int, tuple[list, list]] = {}
+    for (m, _), e in by_kf.items():
+        if "t" not in e or "R" not in e or not e["pos"]:
+            continue
+        xs, cs = maps.setdefault(m, ([], []))
+        xs.append(np.vstack(e["pos"]) @ e["R"].T + e["t"])
+        cs.append(np.vstack(e["col"]))
+    clouds = {m: voxel_thin(np.vstack(xs), np.vstack(cs)) for m, (xs, cs) in maps.items()}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return save_maps(clouds, out_dir, rrd.stem)

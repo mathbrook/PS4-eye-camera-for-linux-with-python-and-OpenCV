@@ -142,11 +142,13 @@ Stereo.T_c1_c2: !!opencv-matrix
   dt: f
   data: [{data}]
 
-ORBextractor.nFeatures: 1200
+# More features and lower FAST thresholds than ORB-SLAM3's defaults
+# (1200, 20, 7): the PS4 camera is noisy and rooms are often dim.
+ORBextractor.nFeatures: 2000
 ORBextractor.scaleFactor: 1.2
 ORBextractor.nLevels: 8
-ORBextractor.iniThFAST: 20
-ORBextractor.minThFAST: 7
+ORBextractor.iniThFAST: 12
+ORBextractor.minThFAST: 5
 
 Viewer.KeyFrameSize: 0.05
 Viewer.KeyFrameLineWidth: 1.0
