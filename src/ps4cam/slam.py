@@ -263,6 +263,15 @@ def _spawn_rerun(rr):
     rr.spawn(executable_path=exe, memory_limit="25%")
 
 
+def _die_with_parent():
+    # Runs in the child before exec: have the kernel SIGTERM ORB-SLAM3 if this
+    # process dies without cleaning up, so it never keeps holding the camera.
+    import ctypes
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+
+
 def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
     import rerun as rr
     import zenoh
@@ -300,7 +309,7 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
 
     log = open(out_dir / f"slam-{stamp}.log", "w")
     orb = subprocess.Popen([str(binary), str(vocab), str(settings), "-1", str(out_dir / f"trajectory-{stamp}")],
-                           stdout=log, stderr=subprocess.STDOUT)
+                           stdout=log, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
 
     viewer = rect = dense = None
     clouds: dict[int, KeyframeCloud] = {}
@@ -416,5 +425,13 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                 ply = out_dir / f"room-{stamp}.ply"
                 save_ply(ply, xyz, rgb)
                 print(f"saved {len(xyz):,} coloured points to {ply}")
+        # Otherwise the viewer keeps showing the last live status forever.
+        lines = ["# Stopped", ""]
         if orb.returncode not in (0, None, -signal.SIGINT):
+            errors = [ln.strip() for ln in Path(log.name).read_text(errors="replace").splitlines()
+                      if "ERROR" in ln or "terminate" in ln][-2:]
+            lines += [f"ORB-SLAM3 exited with code {orb.returncode}."] + [f"- `{e}`" for e in errors]
             print(f"ORB-SLAM3 exited with {orb.returncode}; see {log.name}")
+        else:
+            lines += ["Session ended. Run `ps4cam slam` again to start a new one."]
+        rr.log("status", rr.TextDocument("\n".join(lines), media_type=rr.MediaType.MARKDOWN))
