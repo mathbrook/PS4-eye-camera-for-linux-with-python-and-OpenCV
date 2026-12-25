@@ -32,6 +32,14 @@ def main() -> None:
     rp.add_argument("out", type=Path)
     rp.add_argument("--scale", type=float, default=0.5, help="must match the calibration (default 0.5)")
 
+    sp = sub.add_parser("slam", help="live ORB-SLAM3 with a dense coloured room in Rerun")
+    sp.add_argument("--calib", type=Path, default=Path("calib"),
+                    help="folder with stereo.npz and orbslam3.yaml (default: calib)")
+    sp.add_argument("--orbslam", type=Path, default=Path.home() / "dev" / "ORB_SLAM3",
+                    help="ORB_SLAM3 checkout with stereo_ps4eye built")
+    sp.add_argument("--out", type=Path, default=Path("recordings"),
+                    help="where to save the trajectory, log and room scan")
+
     cp = sub.add_parser("calibrate", help="stereo calibration")
     csub = cp.add_subparsers(dest="step", required=True)
     board = argparse.ArgumentParser(add_help=False)
@@ -69,6 +77,9 @@ def main() -> None:
     elif a.cmd == "record":
         from .record import record
         record(a.out, a.device, a.swap, a.scale)
+    elif a.cmd == "slam":
+        from .slam import run
+        run(a.calib, a.orbslam, a.out)
     elif a.step == "auto":
         from .autocal import DEFAULT_SCREEN_WIDTH_MM, run
         run(a.out, a.device, a.swap, a.screen_width_mm or DEFAULT_SCREEN_WIDTH_MM, a.scale)

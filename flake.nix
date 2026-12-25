@@ -46,6 +46,14 @@
           '';
         });
 
+        # The wheel bundles a viewer binary for FHS systems; `ps4cam slam`
+        # uses the nixpkgs viewer (PS4CAM_RERUN) instead, so drop it.
+        rerun-sdk = prev.rerun-sdk.overrideAttrs (old: {
+          postInstall = (old.postInstall or "") + ''
+            rm -f $out/${python.sitePackages}/rerun_cli/rerun
+          '';
+        });
+
         opencv-python = prev.opencv-python.overrideAttrs (old: {
           buildInputs = (old.buildInputs or [ ]) ++ (with pkgs; [
             libGL
@@ -86,8 +94,14 @@
         })
       ]);
     in {
-      packages.x86_64-linux.default =
-        pythonSet.mkVirtualEnv "ps4cam-env" workspace.deps.default;
+      packages.x86_64-linux.default = pkgs.symlinkJoin {
+        name = "ps4cam";
+        paths = [ (pythonSet.mkVirtualEnv "ps4cam-env" workspace.deps.default) ];
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postBuild = ''
+          wrapProgram $out/bin/ps4cam --set-default PS4CAM_RERUN ${pkgs.rerun}/bin/rerun
+        '';
+      };
 
       apps.x86_64-linux.default = {
         type = "app";
@@ -104,6 +118,7 @@
           UV_NO_SYNC = "1";
           UV_PYTHON = python.interpreter;
           UV_PYTHON_DOWNLOADS = "never";
+          PS4CAM_RERUN = "${pkgs.rerun}/bin/rerun";
         };
         shellHook = ''
           unset PYTHONPATH
