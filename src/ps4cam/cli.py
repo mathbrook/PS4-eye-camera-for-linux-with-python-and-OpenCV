@@ -1,0 +1,74 @@
+"""`ps4cam` command line."""
+
+import argparse
+import os
+from pathlib import Path
+
+# opencv-python's bundled Qt has no Wayland plugin; use XWayland quietly.
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+
+
+def _board(text: str):
+    cols, rows = text.lower().split("x")
+    return int(cols), int(rows)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="ps4cam", description="PS4 stereo camera tools")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="upload firmware (needs USB access to 05a9:0580)")
+
+    cam = argparse.ArgumentParser(add_help=False)
+    cam.add_argument("-d", "--device", type=int, help="/dev/videoN index (default: auto-detect)")
+    cam.add_argument("--swap", action="store_true", help="swap left and right eyes")
+
+    sub.add_parser("view", parents=[cam], help="show both eyes")
+
+    dp = sub.add_parser("depth", parents=[cam], help="live disparity map")
+    dp.add_argument("--calib", type=Path, help="stereo.npz from `calibrate solve` for metric depth")
+
+    rp = sub.add_parser("record", parents=[cam], help="record a sequence for ORB-SLAM3 stereo_euroc")
+    rp.add_argument("out", type=Path)
+    rp.add_argument("--scale", type=float, default=0.5, help="must match the calibration (default 0.5)")
+
+    cp = sub.add_parser("calibrate", help="stereo calibration")
+    csub = cp.add_subparsers(dest="step", required=True)
+    board = argparse.ArgumentParser(add_help=False)
+    board.add_argument("--board", type=_board, default=(9, 6),
+                       help="inner corners, COLSxROWS (default 9x6)")
+    cap = csub.add_parser("capture", parents=[cam, board], help="save chessboard pairs")
+    cap.add_argument("pairs", type=Path, nargs="?", default=Path("calib/pairs"))
+    sol = csub.add_parser("solve", parents=[board], help="solve and write ORB-SLAM3 settings")
+    sol.add_argument("pairs", type=Path, nargs="?", default=Path("calib/pairs"))
+    sol.add_argument("--square", type=float, required=True,
+                     help="chessboard square size in metres, measured on the print")
+    sol.add_argument("--out", type=Path, default=Path("calib"))
+    sol.add_argument("--scale", type=float, default=0.5,
+                     help="image scale ORB-SLAM3 will track at (default 0.5)")
+
+    a = p.parse_args()
+
+    # Import lazily so `ps4cam init` doesn't need OpenCV and vice versa.
+    if a.cmd == "init":
+        from .firmware import upload
+        upload()
+    elif a.cmd == "view":
+        from .viewer import view
+        view(a.device, a.swap)
+    elif a.cmd == "depth":
+        from .viewer import depth
+        depth(a.device, a.swap, a.calib)
+    elif a.cmd == "record":
+        from .record import record
+        record(a.out, a.device, a.swap, a.scale)
+    elif a.step == "capture":
+        from .calibrate import capture
+        capture(a.pairs, a.board, a.device, a.swap)
+    else:
+        from .calibrate import save, solve
+        save(solve(a.pairs, a.board, a.square), a.out, a.scale)
+
+
+if __name__ == "__main__":
+    main()

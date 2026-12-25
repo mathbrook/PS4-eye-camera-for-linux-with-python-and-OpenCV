@@ -1,0 +1,104 @@
+{
+  description = "ps4cam: PS4 stereo camera tools, packaged with uv2nix";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    { self, nixpkgs, uv2nix, pyproject-nix, pyproject-build-systems, ... }:
+    let
+      inherit (nixpkgs) lib;
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      python = pkgs.python312;
+
+      workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
+      overlay = workspace.mkPyprojectOverlay { sourcePreference = "wheel"; };
+
+      # The opencv-python wheel bundles Qt for imshow() but links against
+      # system X11/GL/glib libraries, which have to come from nixpkgs.
+      pyprojectOverrides = _final: prev: {
+        opencv-python = prev.opencv-python.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ (with pkgs; [
+            libGL
+            glib
+            fontconfig
+            freetype
+            dbus
+            libxkbcommon
+            xorg.libX11
+            xorg.libxcb
+            xorg.libXext
+            xorg.libSM
+            xorg.libICE
+            xorg.xcbutilimage
+            xorg.xcbutilkeysyms
+            xorg.xcbutilrenderutil
+            xorg.xcbutilwm
+          ]);
+        });
+      };
+
+      pythonSet = (pkgs.callPackage pyproject-nix.build.packages {
+        inherit python;
+      }).overrideScope (lib.composeManyExtensions [
+        pyproject-build-systems.overlays.default
+        overlay
+        pyprojectOverrides
+      ]);
+
+      # Editable install of ps4cam for the dev shell, so edits need no rebuild.
+      editableSet = pythonSet.overrideScope (lib.composeManyExtensions [
+        (workspace.mkEditablePyprojectOverlay { root = "$REPO_ROOT"; })
+        (final: prev: {
+          ps4cam = prev.ps4cam.overrideAttrs (old: {
+            nativeBuildInputs = old.nativeBuildInputs
+              ++ final.resolveBuildSystem { editables = [ ]; };
+          });
+        })
+      ]);
+    in {
+      packages.x86_64-linux.default =
+        pythonSet.mkVirtualEnv "ps4cam-env" workspace.deps.default;
+
+      apps.x86_64-linux.default = {
+        type = "app";
+        program = "${self.packages.x86_64-linux.default}/bin/ps4cam";
+      };
+
+      devShells.x86_64-linux.default = pkgs.mkShell {
+        packages = [
+          (editableSet.mkVirtualEnv "ps4cam-dev-env" workspace.deps.all)
+          pkgs.uv
+          pkgs.v4l-utils
+        ];
+        env = {
+          UV_NO_SYNC = "1";
+          UV_PYTHON = python.interpreter;
+          UV_PYTHON_DOWNLOADS = "never";
+        };
+        shellHook = ''
+          unset PYTHONPATH
+          export REPO_ROOT=$(git rev-parse --show-toplevel)
+        '';
+      };
+    };
+}

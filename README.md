@@ -35,43 +35,43 @@ https://www.instructables.com/HACK-PlayStation-4-Cam-Into-Cheap-3D-Depth-Camera-
 
 
 ### Software
-Step 1: 
-- First we need to install pysub.
-- ```sudo pip install --pre pyusb```
 
+> This fork packages everything as one `ps4cam` command, built with Nix
+> (uv2nix). Upstream's loose scripts are replaced by subcommands.
 
-Step 2:
-- Now we need to initialize the camera by uploading a modded firmware to the PS4 camera. 
-- ```cd Firmware_loader```
-- ```sudo python3 ps4eye_init.py```
-- Select your camera version by typing ```1``` or ```2```
-- The program should finish with ```PS4 camera firmware uploaded and device reset``` 
+Step 1: get `ps4cam`
+- With Nix: `nix run github:mathbrook/PS4-eye-camera-for-linux-with-python-and-OpenCV -- --help`
+  or, in a clone, `nix develop` (editable install, plus `uv` and `v4l2-ctl`).
+- Without Nix: `uv sync && uv run ps4cam --help`.
 
+Step 2: load the firmware
+- `ps4cam init` should end with `PS4 camera firmware uploaded and device reset`.
+- This needs write access to USB device `05a9:0580`: run it as root, or add a udev rule, e.g. on NixOS:
+  `services.udev.extraRules = ''SUBSYSTEM=="usb", ATTR{idVendor}=="05a9", ATTR{idProduct}=="0580", TAG+="uaccess"'';`
 
-Step 3: 
-- Now we need to know at what index the camera has been initalized. 
-- Type in a Terminal ```v4l2-ctl --list-devices```
-- This should show a device named ```USB Camera-OV580: USB Camera-OV (usb-0000:00:14.0-2):```
-- This device will have two  ```/dev/videoX``` locations. 
-- The number behind ```video``` will indicate the index. The lowest number of the two is the index we need. 
-- Go to ```View_RGB.py``` and ```View_Depth.py``` and change this line with the index number ```cap = cv2.VideoCapture(index number here)```
+Step 3: look at it
+- `ps4cam view` shows both eyes, and `ps4cam depth` shows a live disparity map.
+- The camera's `/dev/videoN` is found automatically (pass `-d N` to override).
+- If depth looks like noise, the eyes are swapped for your unit: add `--swap` to every command.
 
+Step 4: stereo calibration
+- Print `calibration/pattern.png` (9x6 inner corners), stick it to something flat and measure one square.
+- `ps4cam calibrate capture` saves a pair with space when both eyes see the board. Get 30+ from different angles and distances.
+- `ps4cam calibrate solve --square 0.025` (your measurement in metres) writes `calib/stereo.npz` and `calib/orbslam3.yaml`.
+- `ps4cam depth --calib calib/stereo.npz` then shows rectified depth and the distance in metres at the crosshair.
 
-Step 4: 
-Now we can view the Depth or RGB image from the camera. 
-
-- ```cd OpenCV_viewer```
-
-- For RGB run ```python3 View_RGB.py```
-- For Depth run ```python3 View_Depth.py```
-
-- If OpenCV gives a error try changing the index number from Step 3
+Step 5: ORB-SLAM3
+- Live, with [mathbrook/ORB_SLAM3](https://github.com/mathbrook/ORB_SLAM3):
+  `./Examples/Stereo/stereo_ps4eye Vocabulary/ORBvoc.txt path/to/calib/orbslam3.yaml`
+- Offline: `ps4cam record recordings/run1`, then
+  `./Examples/Stereo/stereo_euroc Vocabulary/ORBvoc.txt path/to/calib/orbslam3.yaml recordings/run1 recordings/run1/times.txt`
+- Both expect frames at the scale the calibration was solved for (`--scale`, default 0.5, i.e. 632x400).
 
 ## 3: Changing Video Settings
 After using the camera you may find the default video settings of the camera insufficient. The image may be to dark inside or the resolution is not the one you want to use. These settings can be changed by following the steps below.
 
 To change video settings we first need to install the ```v4l2-utils``` package. We can do this with the following command.
-- ```sudo apt install v4l2-utils```
+- ```sudo apt install v4l2-utils``` (already in this repo's `nix develop` shell)
 
 Now we can view all available settings with.
 - ```v4l2-ctl -l```
