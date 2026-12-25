@@ -46,6 +46,21 @@
           '';
         });
 
+        # Open3D (TSDF fusion for `ps4cam scan`): give it the system libs it
+        # links, and drop the optional TensorFlow/PyTorch op plugins.
+        open3d-cpu = prev.open3d-cpu.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ (with pkgs; [
+            systemdLibs
+            libusb1
+            libidn2
+            libGL
+            libx11
+          ]);
+          postInstall = (old.postInstall or "") + ''
+            rm -f $out/${python.sitePackages}/open3d/open3d_{tf,torch}_ops.so
+          '';
+        });
+
         # The wheel bundles a viewer binary for FHS systems; `ps4cam slam`
         # uses the nixpkgs viewer (PS4CAM_RERUN) instead, so drop it.
         rerun-sdk = prev.rerun-sdk.overrideAttrs (old: {

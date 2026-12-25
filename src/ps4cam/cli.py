@@ -40,6 +40,14 @@ def main() -> None:
     sp.add_argument("--out", type=Path, default=Path("recordings"),
                     help="where to save the trajectory, log and room scan")
 
+    scp = sub.add_parser("scan", help="3D-scan an object into a coloured mesh (live, with ORB-SLAM3)")
+    scp.add_argument("--calib", type=Path, default=Path("calib"))
+    scp.add_argument("--orbslam", type=Path, default=Path.home() / "dev" / "ORB_SLAM3")
+    scp.add_argument("--out", type=Path, default=Path("recordings"))
+    scp.add_argument("--voxel-mm", type=float, default=2.0, help="mesh resolution (default 2 mm)")
+    scp.add_argument("--max-depth", type=float, default=1.0,
+                     help="ignore anything further than this, in metres (default 1.0)")
+
     ep = sub.add_parser("export", help="rebuild room .ply files from a saved Rerun session (.rrd)")
     ep.add_argument("rrd", type=Path)
     ep.add_argument("--out", type=Path, default=Path("recordings"))
@@ -84,6 +92,10 @@ def main() -> None:
     elif a.cmd == "slam":
         from .slam import run
         run(a.calib, a.orbslam, a.out)
+    elif a.cmd == "scan":
+        from .scan import ScanConfig
+        from .slam import run
+        run(a.calib, a.orbslam, a.out, ScanConfig(voxel_m=a.voxel_mm / 1000, max_depth_m=a.max_depth))
     elif a.cmd == "export":
         from .slam import export
         for path in export(a.rrd, a.out):

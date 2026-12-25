@@ -275,9 +275,9 @@ class Viewer:
         self.trail = []
         self.shown: dict[int, int] = {}  # visible keyframe -> batches since its last base
 
-    def status(self, f, stats, counts):
+    def status(self, f, stats, counts, extra=()):
         title, advice = status_text(f, stats)
-        lines = [f"# {title}", ""] + [f"- {a}" for a in advice] + [
+        lines = [f"# {title}", ""] + [f"- {a}" for a in advice] + ["", *extra] + [
             "",
             f"**Keyframes** {counts['kfs']}  ·  **Map points** {counts['mappts']}  ·  "
             f"**Room points** {counts['dense']:,}  ·  **Maps** {counts['maps']}  ·  "
@@ -387,7 +387,8 @@ def _die_with_parent():
     ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
 
 
-def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
+def run(calib_dir: Path, orb_dir: Path, out_dir: Path, scan=None) -> None:
+    """Live session. With `scan` (a scan.ScanConfig), fuse a mesh instead of room points."""
     import rerun as rr
     import zenoh
 
@@ -404,8 +405,16 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
 
-    rr.init("ps4cam slam")
+    rr.init("ps4cam scan" if scan else "ps4cam slam")
     _spawn_rerun(rr)
+
+    scanner = None
+    env = dict(os.environ)
+    if scan:
+        from .scan import FULL_EVERY, Scanner
+
+        scanner = Scanner(rr, npz, scan)
+        env["PS4EYE_FULL_EVERY"] = str(FULL_EVERY)
 
     latest = {"frame": None, "map": None}
     lock = threading.Lock()
@@ -421,10 +430,13 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
     session = zenoh.open(zenoh.Config())
     subs = [session.declare_subscriber("ps4cam/slam/frame", on_frame),
             session.declare_subscriber("ps4cam/slam/map", on_map)]
+    if scanner:
+        subs.append(session.declare_subscriber(
+            "ps4cam/slam/full", lambda sample: scanner.submit(bytes(sample.payload.to_bytes()))))
 
     log = open(out_dir / f"slam-{stamp}.log", "w")
     orb = subprocess.Popen([str(binary), str(vocab), str(settings), "-1", str(out_dir / f"trajectory-{stamp}")],
-                           stdout=log, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
+                           stdout=log, stderr=subprocess.STDOUT, preexec_fn=_die_with_parent, env=env)
 
     viewer = rect = dense = None
     room = Room()
@@ -462,9 +474,10 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                 counts["kfs"], counts["mappts"] = len(h["kfs"]), len(pts)
                 counts["maps"] = len({m for m in room.home_map.values()})
 
+            extra = scanner.status_lines() if scanner else ()
             if fr is None:
                 if viewer is not None:
-                    viewer.status(f, stats, counts)
+                    viewer.status(f, stats, counts, extra)
                 time.sleep(0.005)
                 continue
 
@@ -495,8 +508,8 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                 last_pos = pos
 
             now = time.monotonic()
-            if (f.header["state"] == OK and "ref_kf" in f.header and not stats["blurry"]
-                    and now - last_dense > DENSE_EVERY_S):
+            if (not scanner and f.header["state"] == OK and "ref_kf" in f.header
+                    and not stats["blurry"] and now - last_dense > DENSE_EVERY_S):
                 last_dense = now
                 xyz, rgb = dense.points(left_r, right_r)
                 kf_id = int(f.header["ref_kf"])
@@ -507,7 +520,7 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                 viewer.new_points(room, kf_id, room.active_keyframes().get(kf_id, T_w_kf), new_xyz, new_rgb)
                 counts["dense"] = room.total_points()
 
-            viewer.status(f, stats, counts)
+            viewer.status(f, stats, counts, extra)
     finally:
         for s in subs:
             s.undeclare()
@@ -522,6 +535,9 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
 
         for path in save_maps({m: room.map_cloud(m) for m in room.poses}, out_dir, stamp):
             print(f"saved {path}")
+        if scanner:
+            mesh = scanner.finish(out_dir / f"scan-{stamp}.ply")
+            print(f"saved {mesh}" if mesh else "scan is empty: nothing saved")
         # Otherwise the viewer keeps showing the last live status forever.
         lines = ["# Stopped", ""]
         if orb.returncode not in (0, None, -signal.SIGINT):
