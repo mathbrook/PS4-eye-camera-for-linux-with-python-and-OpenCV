@@ -36,6 +36,16 @@
       # The opencv-python wheel bundles Qt for imshow() but links against
       # system X11/GL/glib libraries, which have to come from nixpkgs.
       pyprojectOverrides = _final: prev: {
+        # pyusb looks libusb up with ctypes.util.find_library, which finds
+        # nothing on NixOS. Hardcode it, like nixpkgs' own pyusb does.
+        pyusb = prev.pyusb.overrideAttrs (old: {
+          postInstall = (old.postInstall or "") + ''
+            substituteInPlace $out/${python.sitePackages}/usb/libloader.py \
+              --replace-fail "lib = locate_library(candidates, find_library)" \
+                             "lib = '${pkgs.libusb1}/lib/libusb-1.0.so'"
+          '';
+        });
+
         opencv-python = prev.opencv-python.overrideAttrs (old: {
           buildInputs = (old.buildInputs or [ ]) ++ (with pkgs; [
             libGL
