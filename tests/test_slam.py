@@ -75,3 +75,16 @@ def test_status_text():
     f = slam.Frame({"state": slam.RECENTLY_LOST, "nkp": 0}, None, None, np.zeros((0, 2)))
     title, advice = slam.status_text(f, {"brightness": 20})
     assert title == "Lost" and any("dark" in a for a in advice)
+
+
+def test_parsed_floats_are_aligned_whatever_the_header_length():
+    # Rerun's Arrow import panics on float buffers that aren't 4-byte aligned.
+    w, h = 4, 2
+    for pad in range(4):
+        header = {"t": 0, "state": slam.OK, "w": w, "h": h, "nkp": 1, "pad": "x" * pad}
+        msg = _pack(header, np.zeros((h, w, 3), np.uint8), np.zeros((h, w), np.uint8),
+                    np.array([[1.0, 2.0]], np.float32))
+        f = slam.Frame.parse(msg)
+        assert f.keypoints.ctypes.data % 4 == 0
+        _, raw = slam.unpack(_pack({"pad": "x" * pad}, np.ones((2, 3), np.float32)))
+        assert slam.floats(raw, 3).ctypes.data % 4 == 0

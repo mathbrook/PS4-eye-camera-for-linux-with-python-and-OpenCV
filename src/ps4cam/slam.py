@@ -44,6 +44,15 @@ def unpack(payload: bytes):
     return json.loads(payload[4 : 4 + n]), memoryview(payload)[4 + n :]
 
 
+def floats(raw, cols: int) -> np.ndarray:
+    """float32 rows from a message buffer, copied so they are aligned.
+
+    The payload starts after a JSON header of any length, so a view into it is
+    often misaligned, and Rerun's Arrow import panics on that.
+    """
+    return np.frombuffer(raw, np.float32).reshape(-1, cols).copy()
+
+
 def pose(values) -> np.ndarray:
     return np.asarray(values, np.float64).reshape(4, 4)
 
@@ -62,7 +71,7 @@ class Frame:
         n_left, n_right = w * hh * 3, w * hh
         left = np.frombuffer(raw[:n_left], np.uint8).reshape(hh, w, 3)
         right = np.frombuffer(raw[n_left : n_left + n_right], np.uint8).reshape(hh, w)
-        kps = np.frombuffer(raw[n_left + n_right :], np.float32).reshape(-1, 2)
+        kps = floats(raw[n_left + n_right :], 2)
         return cls(h, left, right, kps)
 
 
@@ -329,7 +338,7 @@ def run(calib_dir: Path, orb_dir: Path, out_dir: Path) -> None:
                     counts["path_m"] = 0.0
                     last_pos = None
                 map_id = h["map_id"]
-                pts = np.frombuffer(raw, np.float32).reshape(-1, 3)
+                pts = floats(raw, 3)
                 viewer.sparse_map(h, pts)
                 kf_poses = {int(i): pose(T) for i, T in h["kfs"]}
                 for kf_id in list(clouds):
