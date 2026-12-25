@@ -71,3 +71,29 @@ def test_split_shapes_and_swap():
     assert right.min() == 1 and left.max() == 0
     left, right = camera.split(frame, swap=True)
     assert left.min() == 1
+
+
+def test_pose_features_straight_and_tilted():
+    from ps4cam import autocal
+
+    board_img, px = _board_image()
+    size = (camera.EYE_WIDTH, camera.EYE_HEIGHT)
+
+    def corners(rvec, tvec):
+        img = _render(board_img, px, np.array(rvec, float), np.array(tvec, float), 0.0)
+        c = calibrate._corners(img, BOARD)
+        assert c is not None
+        return autocal.features(c, size)
+
+    straight = corners([0, 0, 0], [-0.1, -0.0625, 0.35])
+    assert autocal.POSES[0].ok(straight), autocal.POSES[0].fixes(straight)
+    # Board turned so its left edge is nearer the camera: seen from the left.
+    from_left = corners([0, -0.6, 0], [-0.1, -0.0625, 0.35])
+    assert from_left.yaw > 1.15 and autocal.POSES[7].ok(from_left)
+
+    from_right = corners([0, 0.6, 0], [-0.1, -0.0625, 0.35])
+    assert from_right.yaw < 1 / 1.15 and autocal.POSES[8].ok(from_right)
+    # Same view with the corner order reversed must give the same answer.
+    c = calibrate._corners(_render(board_img, px, np.array([0, -0.6, 0.0]),
+                                   np.array([-0.1, -0.0625, 0.35]), 0.0), BOARD)
+    assert autocal.features(c[::-1], size).yaw == pytest.approx(from_left.yaw)

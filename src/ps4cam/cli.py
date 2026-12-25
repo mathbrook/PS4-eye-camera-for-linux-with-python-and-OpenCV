@@ -39,6 +39,13 @@ def main() -> None:
                        help="inner corners, COLSxROWS (default 9x6)")
     cap = csub.add_parser("capture", parents=[cam, board], help="save chessboard pairs")
     cap.add_argument("pairs", type=Path, nargs="?", default=Path("calib/pairs"))
+    auto = csub.add_parser("auto", parents=[cam],
+                           help="guided capture against this laptop's screen, then solve")
+    auto.add_argument("--screen-width-mm", type=float, default=None,
+                      help="physical width of the screen's image area (default: Framework 13 2.8K)")
+    auto.add_argument("--out", type=Path, default=Path("calib"))
+    auto.add_argument("--scale", type=float, default=0.5,
+                      help="image scale ORB-SLAM3 will track at (default 0.5)")
     sol = csub.add_parser("solve", parents=[board], help="solve and write ORB-SLAM3 settings")
     sol.add_argument("pairs", type=Path, nargs="?", default=Path("calib/pairs"))
     sol.add_argument("--square", type=float, required=True,
@@ -62,6 +69,9 @@ def main() -> None:
     elif a.cmd == "record":
         from .record import record
         record(a.out, a.device, a.swap, a.scale)
+    elif a.step == "auto":
+        from .autocal import DEFAULT_SCREEN_WIDTH_MM, run
+        run(a.out, a.device, a.swap, a.screen_width_mm or DEFAULT_SCREEN_WIDTH_MM, a.scale)
     elif a.step == "capture":
         from .calibrate import capture
         capture(a.pairs, a.board, a.device, a.swap)
